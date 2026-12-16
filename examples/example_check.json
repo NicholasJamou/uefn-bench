@@ -1,0 +1,1 @@
+{"name": "example", "agent": "me", "steps": [{"pick": 1}, {"wait": "EXAMPLE end", "timeout": 30}, {"number": "EXAMPLE players: (\\d+)", "want": 1}]}

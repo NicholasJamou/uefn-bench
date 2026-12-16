@@ -1,0 +1,27 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "uefn-bench"
+version = "0.1.0"
+description = "A shared test bench for UEFN: many agents' checks on one push, each on a fresh save in the live game"
+readme = "README.md"
+requires-python = ">=3.11"
+license = { file = "LICENSE" }
+keywords = ["uefn", "fortnite", "verse", "mcp", "testing", "agents"]
+
+[project.optional-dependencies]
+test = ["pytest"]
+
+[project.urls]
+Homepage = "https://github.com/NicholasJamou/uefn-bench"
+
+[project.scripts]
+uefn-bench = "uefn_bench.cli:main"
+
+[tool.setuptools]
+packages = ["uefn_bench"]
+
+[tool.setuptools.package-data]
+uefn_bench = ["*.verse"]
