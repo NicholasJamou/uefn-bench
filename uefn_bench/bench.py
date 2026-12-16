@@ -150,7 +150,7 @@ class Bench:
             if self.waiting: self.doing = 'idle'; return True
             self._batch(); return False
         self.waiting = ''
-        if (self.project.installed or self.session_dirty) and time.time() - self.ended > self.cfg['linger_seconds']:
+        if (self.project.installed or self.session_dirty) and time.time() - self.ended >= self.cfg['linger_seconds']:
             self.waiting = self._busy()
             if not self.waiting: self._clean(); return False
         self.doing = 'idle'
