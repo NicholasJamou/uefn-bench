@@ -81,8 +81,10 @@ class FakeUefn:
             missing = [v for d in want for v in d['refs'].values() if v not in self.level]
             if not clash and not missing:
                 for d in want: self.level[d['label']] = d; os.makedirs(os.path.dirname(actor('x')), exist_ok=True); open(actor(d['label']), 'w').write('actor')
-            return json.dumps({'placed': [] if clash or missing else [d['label'] for d in want], 'clash': clash, 'missing': missing})
-        for l in want:
+            return json.dumps({'placed': [] if clash or missing else ['/L.' + d['label'] for d in want], 'clash': clash, 'missing': missing})
+        for l, device in list(self.level.items()):
+            if not isinstance(device, dict): continue
+            if not any(d['owner'] == device['owner'] and d.get('path', '/L.' + l) == '/L.' + l for d in want): continue
             self.level.pop(l, None)
             if os.path.exists(actor(l)): os.remove(actor(l))
         return json.dumps({'left': []})

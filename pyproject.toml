@@ -1,14 +1,15 @@
 [build-system]
-requires = ["setuptools>=68"]
+requires = ["setuptools>=77.0.3"]
 build-backend = "setuptools.build_meta"
 
 [project]
 name = "uefn-bench"
-version = "0.1.0"
-description = "A shared test bench for UEFN: many agents' checks on one push, each on a fresh save in the live game"
+version = "0.1.1"
+description = "A shared test bench for UEFN: many agents' checks on one push, with project-specific save reset"
 readme = "README.md"
 requires-python = ">=3.11"
-license = { file = "LICENSE" }
+license = "MIT"
+license-files = ["LICENSE"]
 keywords = ["uefn", "fortnite", "verse", "mcp", "testing", "agents"]
 
 [project.optional-dependencies]

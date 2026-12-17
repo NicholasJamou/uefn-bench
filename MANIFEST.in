@@ -1,0 +1,3 @@
+include CHANGELOG.md
+recursive-include examples *.verse *.json
+include tests/fake_uefn.py

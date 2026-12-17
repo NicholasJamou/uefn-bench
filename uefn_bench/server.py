@@ -1,16 +1,19 @@
 """The bench as a local MCP server that every agent session on this PC can share."""
-import json, os, threading
+import hashlib, json, os, tempfile, threading
+from contextlib import contextmanager
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import urlparse
 from . import bench as bench_module
-from .uefn import Uefn
+from .uefn import Uefn, UefnError
+from .project import Project
+from . import __version__
 
 PORT = int(os.environ.get('UEFN_BENCH_PORT', 8010))
 STR, NUM = {'type': 'string'}, {'type': 'number'}
 STEPS = ' '.join(bench_module.__doc__.split('Steps run in order:')[1].split())
 TOOLS = [
     {'name': 'submit_check', 'description': "Queue a check to run in the live UEFN game. It shares a push with other agents' checks and starts "
-     'on a fresh save. Only the Verse in your branch is applied; left_out in the result says what was not. Read bench_status first for the tests you can pick. Steps, in order: ' + STEPS,
+     'after calling the project save reset. Only the Verse in your branch is applied; left_out in the result says what was not. Read bench_status first for the tests you can pick. Steps, in order: ' + STEPS,
      'inputSchema': {'type': 'object', 'required': ['name', 'steps'], 'properties': {
          'name': STR, 'agent': {**STR, 'description': 'who is asking, e.g. ui'},
          'branch': {'anyOf': [STR, {'type': 'array', 'items': STR}], 'description': 'your git branch, committed; or a list to test together. Leave out to test the project as it is.'},
@@ -61,7 +64,7 @@ def handler(b):
             if 'id' not in m: return self.reply(202)
             if method == 'initialize':
                 r = {'protocolVersion': p.get('protocolVersion', '2025-06-18'), 'capabilities': {'tools': {}},
-                     'serverInfo': {'name': 'uefn-bench', 'version': '1'}}
+                     'serverInfo': {'name': 'uefn-bench', 'version': __version__}}
             elif method == 'tools/list': r = {'tools': TOOLS}
             elif method == 'ping': r = {}
             elif method == 'tools/call':
@@ -90,14 +93,63 @@ def load(path):
     return cfg
 
 
-def serve(path, port=PORT):
+@contextmanager
+def project_lock(folder):
+    """One process per canonical directory, across ports. The OS releases on exit."""
+    key = os.path.normcase(os.path.realpath(folder))
+    root = os.path.join(os.environ.get('LOCALAPPDATA') or tempfile.gettempdir(), 'uefn-bench', 'locks')
+    os.makedirs(root, exist_ok=True)
+    path = os.path.join(root, hashlib.sha256(os.fsencode(key)).hexdigest() + '.lock')
+    with open(path, 'a+b') as f:
+        try:
+            if os.name == 'nt':
+                import msvcrt
+                f.seek(0)
+                msvcrt.locking(f.fileno(), msvcrt.LK_NBLCK, 1)
+            else:
+                import fcntl
+                fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError as e:
+            raise SystemExit(f'Another bench already holds {folder}: {e}') from e
+        yield
+
+
+@contextmanager
+def exclusive(path):
     cfg = load(path)
     state = os.path.expandvars(cfg.get('state_dir') or os.path.join('%LOCALAPPDATA%', 'uefn-bench', cfg['name']))
-    http = Server(('127.0.0.1', port), None)                # the port comes first: two benches must never share a project
-    b = bench_module.Bench(cfg, state, Uefn(cfg.get('uefn_mcp', 'http://127.0.0.1:8000/mcp')))
-    http.RequestHandlerClass = handler(b)
-    stop = threading.Event()
-    threading.Thread(target=b.run_forever, args=(stop,), daemon=True).start()
-    print(f"uefn-bench for {cfg['name']} at http://127.0.0.1:{port}/mcp, results in {state}", flush=True)
-    try: http.serve_forever()
-    except KeyboardInterrupt: stop.set()
+    with project_lock(cfg['content_dir']), project_lock(state):
+        yield cfg, state, Uefn(cfg.get('uefn_mcp', 'http://127.0.0.1:8000/mcp'))
+
+
+def recover(path):
+    """Only undo project changes. Never start a session, run jobs or push."""
+    with exclusive(path) as (cfg, state, uefn):
+        project = Project(cfg, state)
+        if not project.installed:
+            print('No recorded installation to recover.')
+            return
+        try:
+            project.must_be_open(uefn)
+            diff = project.remove(uefn)
+        except (OSError, ValueError, UefnError) as e:
+            raise SystemExit(f'Recovery stopped. Keep {state} and check your backup. {e}') from e
+        if project.installed:
+            raise SystemExit(f'Preserved edits in {diff}. Save them separately, restore originals from {state} and retry.')
+        print('Project restored.' if not diff else f'Bench removed. Review changed files before uploading: {diff}')
+
+
+def serve(path, port=PORT):
+    with exclusive(path) as (cfg, state, uefn), Server(('127.0.0.1', port), None) as http:
+        b = bench_module.Bench(cfg, state, uefn)
+        http.RequestHandlerClass = handler(b)
+        stop = threading.Event()
+        worker = threading.Thread(target=b.run_forever, args=(stop,), daemon=True)
+        worker.start()
+        print(f"uefn-bench for {cfg['name']} at http://127.0.0.1:{port}/mcp, results in {state}", flush=True)
+        try: http.serve_forever()
+        except KeyboardInterrupt: pass
+        finally:
+            stop.set()
+            with b.lock: b.lock.notify_all()
+            worker.join()

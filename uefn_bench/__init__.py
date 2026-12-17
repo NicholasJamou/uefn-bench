@@ -1,2 +1,2 @@
-"""A shared test bench for UEFN: many agents' checks on one push, each on a fresh save in the live game."""
-__version__ = '0.1.0'
+"""A shared test bench for UEFN: many agents' checks on one push, with project-specific save reset."""
+__version__ = '0.1.1'

@@ -1,7 +1,10 @@
 # uefn-bench
 
+**Experimental v0.1.1.** Back up your project and use a disposable test session. The bench edits Verse and saves editor packages.
+If upgrading, read the [recovery and upgrade notes](CHANGELOG.md) first.
+
 **A shared test bench for UEFN.** Checking a change in UEFN usually means: push, wait a minute or two, look, repeat, one person
-or agent at a time. uefn-bench queues everyone's checks, puts them in **one push**, runs each on a **fresh save** in the live game,
+or agent at a time. uefn-bench queues everyone's checks, puts them in **one push**, runs each in a fresh round after calling your save reset,
 and hands back pass or fail, the reason, the log and pictures.
 
 It's made for people who build islands with several AI agents at once (Claude Code, Cursor or anything that speaks MCP), and works
@@ -108,10 +111,32 @@ match the base branch, or branch checks are refused.
 - It replaces a session after 8 hours, because a push into an expiring server can jam UEFN.
 - It resets the player's save in the test session, over and over.
 
-**Before you upload or publish:** run `uefn-bench hold "uploading"`, wait until `uefn-bench status` shows
-`"test_parts_in_project": false`, upload, then `uefn-bench release`.
+**Before uploading**, run `uefn-bench hold "uploading"`. Wait for `uefn-bench status` to show your active hold and
+`"test_parts_in_project": false` together. Review any changes reported in `last_clean` before uploading. A hold survives a restart.
+Run `uefn-bench release` after uploading. A hold cannot cancel an editor call already in progress.
+
+### Recover an interrupted run
+
+Stop the server, open the correct project in UEFN with MCP enabled and run this from the same working directory.
+
+```
+uefn-bench recover my-bench/bench.json
+```
+
+This removes recorded test devices and restores project files without pushing or running queued jobs. Each device has
+a unique ownership tag. Cleanup also checks its object path when the editor confirmed placement. Inspect the Outliner for
+any untagged device left by an interruption during creation. Never delete a device solely because its label matches.
+
+If a file was edited or deleted outside the bench, cleanup preserves the change and keeps the recovery record.
+Copy your edits outside Content, then restore the affected files from `originals/` in the state directory.
+For a bench-created file with no original, move the edited copy out of Content. Run recovery again and reapply your edits
+to the clean files. The default state directory is `%LOCALAPPDATA%/uefn-bench/<name>`. Keep it until recovery succeeds.
+Use one state directory per island, including project copies. A second server for the same project or state directory
+is blocked even if you change ports.
 
 The bench listens only on your own PC, but any program on it can send checks.
+A dropped input can briefly start the wrong device. The bench resets the save before retrying a selection.
+Keep tests free of irreversible side effects. The generated reset template does nothing until you implement it.
 
 ## Settings in bench.json
 
@@ -128,11 +153,11 @@ Set `UEFN_BENCH_PORT` to use a port other than 8010.
 
 ## What has and hasn't been tried
 
-Version 0.1. It has been used in the live editor on one island: up to three checks and two branches on a push, pictures, the upload
+An earlier build was used in the live editor on one island: up to three checks and two branches on a push, pictures, the upload
 hold, clean-up and session renewal. Not yet tried live: another island, Verse at the top of Content or more than one folder deep,
 branches that git can't merge, the example test and the template `init` writes. The last live run was also just before the code was
-packaged for release. All of it but the Verse passes the bench's own tests, which run against a simulated UEFN: `pip install .[test]`,
-then `pytest`. **Keep a backup of your project, and please report what breaks.**
+packaged for release. Version 0.1.1 has simulator coverage. Live Windows validation is pending. To run the suite from a checkout,
+use `python -m pip install ".[test]"` then `python -m pytest`. **Keep a backup of your project, and please report what breaks.**
 
 Known limits: one project, one Verse folder and one player per bench. A branch can't bring new devices or art. Tests mustn't make the
 player jump or crouch, because the bench uses those to signal the game.
