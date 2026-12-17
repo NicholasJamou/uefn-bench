@@ -130,7 +130,7 @@ def test_dropped_key_presses_never_run_the_wrong_test(rig):
         return real(name, a)
     rig.fake.answer = drop; a = rig.submit({'pick': 2}, {'pictures_until': 'TEST end', 'timeout': 10}); rig.bench.tick()
     r = rig.bench.result(a); assert r['state'] == 'passed' and len(r['pictures']) == 2, r['why']
-    assert [e['message'] for e in rig.fake.entries if 'heard' in e['message']][:3] == ['BENCH heard 1', 'BENCH heard 2', 'BENCH heard 3']
+    assert [e['message'] for e in rig.fake.entries if 'heard' in e['message']][:4] == ['BENCH heard 1', 'BENCH heard 2', 'BENCH heard 1', 'BENCH heard 3']
 
 
 def test_bad_checks_are_refused_with_reasons():

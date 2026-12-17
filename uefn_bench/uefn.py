@@ -1,6 +1,8 @@
 """Client for Epic's UEFN MCP server: one persistent session, 'slow task' retries, and the few calls the bench needs."""
 import base64, json, threading, time, urllib.error, urllib.request
 
+from . import __version__
+
 SESSION = 'ValkyrieFortniteToolset.SessionToolset'
 CAPTURE = 'SceneCaptureToolset.SceneCaptureToolset'
 
@@ -22,7 +24,7 @@ class Uefn:
     def _connect(self):
         self.sid = None
         self.sid, _ = self._post({'jsonrpc': '2.0', 'id': 1, 'method': 'initialize', 'params': {
-            'protocolVersion': '2025-06-18', 'capabilities': {}, 'clientInfo': {'name': 'uefn-bench', 'version': '1'}}}, 20)
+            'protocolVersion': '2025-06-18', 'capabilities': {}, 'clientInfo': {'name': 'uefn-bench', 'version': __version__}}}, 20)
         self._post({'jsonrpc': '2.0', 'method': 'notifications/initialized'}, 20)
 
     def content(self, toolset, name, args=None, timeout=600):

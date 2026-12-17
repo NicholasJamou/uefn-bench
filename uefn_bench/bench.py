@@ -17,6 +17,7 @@ from datetime import datetime, timezone
 from . import desk
 from .branches import BranchError, Branches, plain
 from .project import Project
+from .storage import write_json
 from .uefn import UefnError
 
 KINDS = ('pick', 'press', 'sleep', 'wait', 'expect', 'never', 'number', 'picture', 'pictures_until')
@@ -69,9 +70,14 @@ class Bench:
         os.makedirs(os.path.join(state, 'results'), exist_ok=True)
         self.project = Project(self.cfg, state)
         self.branches = Branches(self.cfg['repo'], self.cfg.get('base', 'main'), self.cfg['sync']) if self.cfg.get('repo') else None
+        self.working = False
+        self.recovering = self.project.installed
         self.good = set()                                   # branch mixes known to build
         self.lock = threading.Condition()
         self.jobs, self.hold, self.doing, self.waiting, self.last_clean = {}, None, 'idle', '', ''
+        self.hold_path = os.path.join(state, 'hold.json')
+        if os.path.exists(self.hold_path):
+            with open(self.hold_path, encoding='utf-8') as f: self.hold = json.load(f)
         self.sent = None                                    # what the session last got: {path: (size, mtime), or a hash for Verse}
         self.session_dirty = self.project.installed         # the running session may hold test parts (also after a crash)
         self.pushes, self.session_from, self.ended = 0, None, 0
@@ -119,14 +125,16 @@ class Bench:
     def status(self):
         with self.lock:
             return {'doing': self.doing, 'waiting': self.waiting, 'hold': self.hold, 'pushes': self.pushes,
-                    'test_parts_in_project': self.project.installed, 'last_clean': self.last_clean,
+                    'test_parts_in_project': self.project.installed or (self.hold is not None and self.working), 'last_clean': self.last_clean,
                     'tests': [{'pick': t['pick'], 'about': t.get('about', t['file'])} for t in self.cfg['tests']],
                     'queued': [{'id': j['id'], 'name': j['name'], 'agent': j['agent'], 'branches': j['branches'],
                                 'note': j.get('apart', '')} for j in self._queued()]}
 
     def set_hold(self, on, who='', why=''):
         with self.lock:
-            self.hold = {'who': who, 'why': why} if on else None
+            hold = {'who': who, 'why': why} if on else None
+            write_json(self.hold_path, hold)
+            self.hold = hold
             self.lock.notify_all()
         return self.status()
 
@@ -142,8 +150,24 @@ class Bench:
 
     def tick(self):
         """One turn of work. True when there was nothing to do, or it has to wait."""
-        if self.hold and self.project.installed:            # a hold may mean "I'm about to upload": no test code may stay
-            self._take_out()
+        # Reserve the worker before checking the hold. A hold cannot report clean
+        # while an earlier tick might still write files or finish an editor call.
+        with self.lock:
+            if self.hold and not self.project.installed:
+                self.waiting, self.doing = self._busy(), 'idle'
+                return True
+            self.working = True
+        try:
+            return self._work()
+        finally:
+            with self.lock:
+                self.working = False
+                self.lock.notify_all()
+
+    def _work(self):
+        if self.project.installed and (self.hold or self.recovering or not self.project.ready):
+            if not self._take_out(): return True
+        self.recovering = False
         with self.lock: queued = self._queued()
         if queued:
             self.waiting = self._blocked()
@@ -172,7 +196,7 @@ class Bench:
 
     def _save(self, j):
         d = os.path.join(self.state, 'results', j['id']); os.makedirs(d, exist_ok=True)
-        with open(os.path.join(d, 'result.json'), 'w', encoding='utf-8') as f: json.dump(j, f, indent=1)
+        write_json(os.path.join(d, 'result.json'), j)
 
     def _finish(self, j, state, why=''):
         with self.lock:
@@ -182,7 +206,12 @@ class Bench:
         run = []
         try:
             run = self._prepare()
-            if run: self._session(); self._push(); self._reset()
+            if not run or self.hold: return
+            self._session()
+            if self.hold: return
+            self._push()
+            if self.hold: return
+            self._reset()
         except (UefnError, ValueError, OSError) as e:               # not the fault of any one check
             for j in run or self._queued(): self._finish(j, 'error', str(e))
             return
@@ -220,9 +249,12 @@ class Bench:
         self.doing = 'putting the test parts in and building'
         self.project.must_be_open(self.uefn)
         if not self.project.installed:
-            errors = self.project.install(self.uefn)
+            errors = self.project.install(self.uefn, lambda: self.hold is not None)
+            if self.hold: return []
             if errors: raise ValueError('the project does not build:\n' + '\n'.join(errors[:20]))
-        queued = self._queued(); first = queued[0]
+        if self.hold: return []
+        with self.lock: queued = self._queued()
+        first = queued[0]
         if not first['branches']:
             run = [j for j in queued if not j['branches']]
             self.project.use({}); errors = self.uefn.build()
@@ -239,6 +271,7 @@ class Bench:
             return self._together([first], first['branches'])
         tip, have, run = base, {}, []
         for j in [j for j in queued if j['branches'] and not j.get('mixed')]:
+            if self.hold: return []
             self.doing = f"building {', '.join(j['branches'])} alone"
             own, why = self._alone(base, j)
             if why: self._finish(j, 'error', why); continue
@@ -302,16 +335,21 @@ class Bench:
         self.last_clean = f"{time.strftime('%d %b %H:%M')}: " + ('every project file is as it was' if not diff
                           else 'files changed since the bench went in: ' + ', '.join(diff[:10]))
         self.doing = 'idle'
+        if self.project.installed:
+            self.waiting = 'cleanup blocked by edits, preserve your changes and restore originals: ' + ', '.join(diff[:10])
+            return False
+        return True
 
     def _clean(self):
         """Test parts out, and the running session back on the clean build."""
-        if self.project.installed: self._take_out()
+        if self.project.installed and not self._take_out(): return
         self.doing = 'putting the clean build back'
         self.project.must_be_open(self.uefn)
         errors = self.uefn.build()
         if errors: self.last_clean += '; but the project does not build: ' + errors[0]
         elif self.uefn.session('GetSessionStatus') == 'Connected': self._push()
-        self.session_dirty, self.doing = False, 'idle'
+        if not self.hold: self.session_dirty = False
+        self.doing = 'idle'
 
     # ---- session and push
 
@@ -349,9 +387,10 @@ class Bench:
         return out
 
     def _push(self):
+        if self.hold: return
         now = self._stamps()
         changed = None if self.sent is None else [p for p in now.keys() | self.sent.keys() if now.get(p) != self.sent.get(p)]
-        if changed == []: return
+        if changed == [] or self.hold: return
         verse = changed is not None and all(p.endswith('.verse') for p in changed)
         self.doing = 'pushing ' + ('Verse only' if verse else 'the project')
         self.sent, self.session_dirty = None, True          # unknown until the push succeeds
@@ -412,7 +451,10 @@ class Bench:
 
     def _signal(self, jumps):
         """Starts a round and jumps; again in a new round if the game dropped a key press, which could pick the wrong test."""
-        for _ in range(4):
+        for attempt in range(4):
+            # A shorter burst can already have run another device. Starting a
+            # round reloads its save, so reset before retrying a selection.
+            if attempt and jumps > 1: self._reset()
             self._round(); self._jump(jumps)
             k = self._until(r'^BENCH heard \d+$', 8)
             heard = self.seen[k]['message'] if k is not None else 'BENCH heard nothing'

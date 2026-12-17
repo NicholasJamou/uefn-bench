@@ -3,6 +3,7 @@
   uefn-bench init PROJECT_FOLDER [FOLDER]   write bench.json for a UEFN project (in FOLDER, or here)
   uefn-bench doctor bench.json              check the setup; changes nothing
   uefn-bench serve bench.json               run the bench
+  uefn-bench recover bench.json             restore after an interruption with the server stopped
   uefn-bench status                         what it is doing, the queue, and the tests you can pick
   uefn-bench submit check.json              queue a check
   uefn-bench result ID [SECONDS]            a check's result, waiting up to 50 seconds for it
@@ -32,6 +33,8 @@ def main(a=None):
         from .setup_project import doctor; code = 0 if doctor(rest[0]) else 1
     elif do == 'serve' and rest:
         from .server import serve; serve(rest[0]); code = 0
+    elif do == 'recover' and rest:
+        from .server import recover; recover(rest[0]); code = 0
     elif do == 'status': code = ask('bench_status', {})
     elif do == 'submit' and rest:
         with open(rest[0], encoding='utf-8') as f: code = ask('submit_check', json.load(f))

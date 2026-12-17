@@ -1,5 +1,6 @@
 """Puts the bench's Verse and test devices into a UEFN project, and takes them out again leaving every file as it was."""
-import hashlib, json, os, re, shutil
+import hashlib, json, os, re, shutil, uuid
+from .storage import atomic_write, digest, write_json
 
 KIT = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'bench_kit.verse')
 GUARD = r'if \(not Enabled\?\):(\r?\n)\s+return'
@@ -15,24 +16,31 @@ missing = sorted({x for d in WANT for v in d['refs'].values() for x in (v if isi
 out = []
 if not clash and not missing:
     for d in WANT:
-        r = await call_tool('EditorToolset.LevelToolset.AddToSceneFromAsset', assetPath=d['class'], name=d['label'], xform=unreal.Transform(unreal.Vector(*d['at']), unreal.Rotator(0, 0, 0), unreal.Vector(1, 1, 1)))
-        a = unreal.find_object(None, r['refPath']); a.modify(); a.set_actor_label(d['label']); a.set_actor_hidden_in_game(True); a.set_actor_enable_collision(False)
+        r = await call_tool('EditorToolset.LevelToolset.AddToSceneFromAsset', assetPath=d['class'], name=d['owner'], xform=unreal.Transform(unreal.Vector(*d['at']), unreal.Rotator(0, 0, 0), unreal.Vector(1, 1, 1)))
+        a = unreal.find_object(None, r['refPath']); a.modify()
+        a.tags = [*a.tags, unreal.Name(d['owner'])]
+        if not a.actor_has_tag(d['owner']): raise RuntimeError('could not mark test device')
+        a.set_actor_label(d['label']); a.set_actor_hidden_in_game(True); a.set_actor_enable_collision(False)
         v = dict(d['values']); v.update({k: ref(x) for k, x in d['refs'].items()})
         if v:
             s = json.loads(await call_tool('EditorToolset.ObjectToolset.GetProperties', instance={'refPath': a.get_path_name()}, properties=['Script']))['Script']['refPath']
             await call_tool('EditorToolset.ObjectToolset.SetProperties', instance={'refPath': s}, values=json.dumps(v))
-        out.append(d['label'])
-    unreal.EditorLoadingAndSavingUtils.save_dirty_packages(True, True)
+        out.append(a.get_path_name())
+    if not unreal.EditorLoadingAndSavingUtils.save_dirty_packages(True, True):
+        raise RuntimeError('could not save test devices')
 json.dumps(dict(placed=out, clash=clash, missing=missing))
 '''
 REMOVE = '''
 import json
 WANT = json.loads(%r)
 sub = unreal.get_editor_subsystem(unreal.EditorActorSubsystem)
-for a in sub.get_all_level_actors():
-    if a.get_actor_label() in WANT: sub.destroy_actor(a)
-unreal.EditorLoadingAndSavingUtils.save_dirty_packages(True, True)
-json.dumps(dict(left=[a.get_actor_label() for a in sub.get_all_level_actors() if a.get_actor_label() in WANT]))
+def owned(a):
+    return any(a.actor_has_tag(d['owner']) and (not d.get('path') or a.get_path_name() == d['path']) for d in WANT)
+actors = [a for a in sub.get_all_level_actors() if owned(a)]
+for a in actors: sub.destroy_actor(a)
+if actors and not unreal.EditorLoadingAndSavingUtils.save_dirty_packages(True, True):
+    raise RuntimeError('could not save device removal')
+json.dumps(dict(left=[a.get_path_name() for a in sub.get_all_level_actors() if owned(a)]))
 '''
 
 
@@ -73,6 +81,10 @@ class Project:
     @property
     def installed(self): return os.path.exists(self.note)
 
+    @property
+    def ready(self):
+        return self.note_read().get('ready', False)
+
     def _devices(self):
         out = [{'label': 'bench_listener', 'class': self.class_path('bench_listener_device'), 'at': [0, 0, -2000], 'values': {}, 'refs': {}}]
         lib = {}
@@ -101,7 +113,7 @@ class Project:
             if n < 1: raise ValueError(f"{t['file']}: nothing matches {old}")
         return new.encode('utf-8')
 
-    def _kept(self, rel): return os.path.join(self.kept, rel.replace('/', '__'))
+    def _kept(self, rel): return os.path.join(self.kept, rel)
 
     def _read(self, path):
         if not os.path.exists(path): return None
@@ -109,7 +121,9 @@ class Project:
 
     def original(self, rel, note=None):
         """The project's own version of a file, whatever the bench has done to it; None if it has none."""
-        if rel in (note or self.note_read())['touched']: return self._read(self._kept(rel))
+        n = note or self.note_read()
+        if rel in n['touched']:
+            return self._read(self._kept(rel)) if rel in n['before'] else None
         return self._read(os.path.join(self.content, rel))
 
     def verse(self, folders):
@@ -126,7 +140,23 @@ class Project:
 
     def note_read(self):
         if not self.installed: return {'touched': []}
-        with open(self.note) as f: return json.load(f)
+        with open(self.note) as f: n = json.load(f)
+        if n.get('content') != os.path.normcase(os.path.realpath(self.content)):
+            raise ValueError('Recovery state belongs to another project or v0.1.0. Check the backup before continuing.')
+        return n
+
+    def _check(self, rel, expected):
+        if digest(self._read(os.path.join(self.content, rel))) != expected:
+            raise ValueError(f'{rel} changed outside the bench. Preserve the edit and restore the original before continuing.')
+
+    def _replace(self, rel, data, expected):
+        path = os.path.join(self.content, rel)
+        if data is None:
+            self._check(rel, expected)
+            if expected is not None: os.remove(path)
+        else:
+            atomic_write(path, data, before_replace=lambda: self._check(rel, expected))
+
 
     def use(self, changes):
         """Makes the project's Verse its own version plus these changes ({path: bytes or None}) plus the bench's parts."""
@@ -144,60 +174,73 @@ class Project:
                 want[rel] = self._patched(rel, data)
             else: want[rel] = self._patched(rel, mine)
             if rel in self._tests() and want[rel] is None: raise ValueError(f'{rel}: the bench needs this test, but it is missing')
-        for rel in want:                                            # keep the originals and say what is coming, before writing anything
-            if rel not in n['touched']:
-                mine = self.original(rel, n)
-                if mine is not None: shutil.copy2(os.path.join(self.content, rel), self._kept(rel))
+        # Validate the entire batch before changing anything. Trust only the
+        # latest committed write, even if an earlier batch had identical bytes.
+        for rel in want:
+            self._check(rel, n['current'].get(rel, n['before'].get(rel)))
+        for rel in want:
+            if rel not in n['current']:
+                original = self.original(rel, n)
+                if original is not None: atomic_write(self._kept(rel), original)
+                n['current'][rel] = n['before'].get(rel)
                 n['touched'].append(rel)
-            h = want[rel] and hashlib.sha256(want[rel]).hexdigest()
-            if h not in n['wrote'].setdefault(rel, []): n['wrote'][rel].append(h)
-        self._note(touched=n['touched'], wrote=n['wrote'])
+        pending = {rel: digest(data) for rel, data in want.items()}
+        # A crash may leave either side of each atomic replacement on disk.
+        self._note(touched=n['touched'], current=n['current'], pending=pending, ready=False)
         for rel, data in want.items():
-            p = os.path.join(self.content, rel)
-            if data is None:
-                if os.path.exists(p): os.remove(p)
-            elif self._read(p) != data:
-                os.makedirs(os.path.dirname(p), exist_ok=True)
-                with open(p, 'wb') as f: f.write(data)
+            if pending[rel] != n['current'][rel]:
+                self._replace(rel, data, n['current'][rel])
+        self._note(current=pending, pending={}, ready=n['ready'])
 
-    def install(self, uefn):
-        """Puts the bench's parts in. Returns build errors; [] when everything is in and saved."""
-        errors = uefn.build()                                       # the project's own errors, before the bench adds anything
-        if errors: return errors
+    def install(self, uefn, held=lambda: False):
+        """Journal each actor's unique ownership tag before asking UEFN to create it."""
+        errors = uefn.build()
+        if errors or held(): return errors
         devices = self._devices()
         os.makedirs(self.kept, exist_ok=True)
-        with open(self.note, 'w') as f:                             # from here on a crash can be undone
-            json.dump({'before': self.prints(), 'touched': [], 'wrote': {}, 'devices': []}, f)
+        write_json(self.note, {'content': os.path.normcase(os.path.realpath(self.content)),
+                               'before': self.prints(), 'touched': [], 'current': {}, 'pending': {},
+                               'devices': [], 'ready': False})
         try: self.use({}); errors = uefn.build()
         except ValueError: self.remove(uefn); raise
-        if errors:
+        if errors or held():
             self.remove(uefn); return ['with the bench installed: ' + e for e in errors]
-        self._note(devices=[d['label'] for d in devices])
+        for d in devices: d['owner'] = 'uefn_bench_' + uuid.uuid4().hex
+        owned = [{'owner': d['owner']} for d in devices]
+        self._note(devices=owned)
         r = json.loads(uefn.python(PLACE % json.dumps(devices)))
         if r['clash'] or r['missing']:
-            self._note(devices=[])                                  # those devices are the project's own: never delete them
+            self._note(devices=[])
             self.remove(uefn); raise ValueError(f"already in the level: {', '.join(r['clash'])}" if r['clash'] else
                                                 f"a test device needs these actors, but the level has none with that name: {', '.join(r['missing'])}")
+        for d, path in zip(owned, r['placed'], strict=True): d['path'] = path
+        self._note(devices=owned, ready=True)
         return []
 
     def _note(self, **kw):
-        with open(self.note) as f: n = json.load(f)
-        n.update(kw)
-        with open(self.note, 'w') as f: json.dump(n, f)
+        write_json(self.note, {**self.note_read(), **kw})
 
     def remove(self, uefn):
-        """Takes it all out. Returns files that differ from before the install ([] = exactly as it was)."""
+        """Restore owned changes. Retain the journal and originals on conflict."""
         if not self.installed: return []
-        with open(self.note) as f: n = json.load(f)
+        n = self.note_read()
+        self._note(ready=False)
         if n['devices']:
             left = json.loads(uefn.python(REMOVE % json.dumps(n['devices'])))['left']
             if left: raise ValueError(f'could not remove {left}')
-        now = self.prints()
+            self._note(devices=[])
+        conflicts = []
         for rel in n['touched']:
-            if now.get(rel) not in n['wrote'].get(rel, []) + [n['before'].get(rel)]: continue     # edited meanwhile: keep theirs, report it
-            p = os.path.join(self.content, rel)
-            if rel in n['before']: shutil.copy2(self._kept(rel), p)
-            elif os.path.exists(p): os.remove(p)
+            current = digest(self._read(os.path.join(self.content, rel)))
+            if current == n['before'].get(rel): continue
+            if current != n['current'][rel] and not (rel in n['pending'] and current == n['pending'][rel]):
+                conflicts.append(rel)
+                continue
+            original = self._read(self._kept(rel)) if rel in n['before'] else None
+            if digest(original) != n['before'].get(rel):
+                raise ValueError(f'original backup damaged or missing: {rel}')
+            self._replace(rel, original, current)
+        if conflicts: return sorted(conflicts)
         now, was = self.prints(), n['before']
         diff = sorted(k for k in now.keys() | was.keys() if now.get(k) != was.get(k))
         os.remove(self.note); shutil.rmtree(self.kept, ignore_errors=True)
